@@ -43,6 +43,10 @@ Public domain
 Version History
 ---------------
 
+* MrMage's changes (2026-10, ported from Timing 2026.6)
+	- App Translocation: decide from the original location (`SecTranslocateCreateOriginalPathForURL`, as in upstream's open pull request #60), and replace an existing copy only after the new one is copied next to it, stripped of quarantine and verified. Before, a quarantined copy in /Applications that ran translocated trashed itself and the fresh copy (upstream issue #86)
+	- Install() clears the quarantine attribute with removexattr() instead of an xattr task, whose waitUntilExit ran the run loop. Apps whose delegate returns YES from applicationShouldTerminateAfterLastWindowClosed must return NO while PFMoveIsInProgress() (upstream issue #64): the move alert is often the only window, and its closing quits the app halfway through the move
+
 * 1.25
 	- Added Greek and Vietnamese localizations
 	- Update project for Xcode 11.5

@@ -12,6 +12,7 @@
 #import <Security/Security.h>
 #import <dlfcn.h>
 #import <sys/mount.h>
+#import <sys/xattr.h>
 
 @interface LetsMove : NSObject
 @end
@@ -51,6 +52,8 @@ static NSString *AlertSuppressKey = @"moveToApplicationsFolderAlertSuppress";
 static BOOL MoveInProgress = NO;
 
 // Helper functions
+static NSString *OriginalBundlePath(void);
+static BOOL IsTranslocatedPath(NSString *path);
 static NSString *PreferredInstallLocation(BOOL *isUserDirectory);
 static BOOL IsInApplicationsFolder(NSString *path);
 static BOOL IsInDownloadsFolder(NSString *path);
@@ -60,7 +63,11 @@ static NSString *ContainingDiskImageDevice(NSString *path);
 static BOOL Trash(NSString *path);
 static BOOL DeleteOrTrash(NSString *path);
 static BOOL AuthorizedInstall(NSString *srcPath, NSString *dstPath, BOOL *canceled);
+static BOOL Install(NSString *srcPath, NSString *dstPath);
 static BOOL CopyBundle(NSString *srcPath, NSString *dstPath);
+static NSString *TemporaryPathNextTo(NSString *dstPath);
+static BOOL IsCompleteCopy(NSString *srcPath, NSString *copyPath);
+static void StripQuarantine(NSString *path);
 static NSString *ShellQuotedString(NSString *string);
 static void Relaunch(NSString *destinationPath);
 
@@ -79,8 +86,8 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 	// Skip if user suppressed the alert before
 	if ([[NSUserDefaults standardUserDefaults] boolForKey:AlertSuppressKey]) return;
 
-	// Path of the bundle
-	NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+	// Path of the bundle. Under App Translocation, this is where the app really is, not the read-only mount it runs from.
+	NSString *bundlePath = OriginalBundlePath();
 
 	// Check if the bundle is embedded in another application
 	BOOL isNestedApplication = IsApplicationAtPathNested(bundlePath);
@@ -188,7 +195,7 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 			}
 		}
 		else {
-			// If a copy already exists in the Applications folder, put it in the Trash
+			// If a copy already exists in the Applications folder, Install() puts it in the Trash
 			if ([fm fileExistsAtPath:destinationPath]) {
 				// But first, make sure that it's not running
 				if (IsApplicationAtPathRunning(destinationPath)) {
@@ -198,13 +205,9 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 					MoveInProgress = NO;
 					exit(0);
 				}
-				else {
-					if (!Trash([applicationsDirectory stringByAppendingPathComponent:bundleName]))
-						goto fail;
-				}
 			}
 
- 			if (!CopyBundle(bundlePath, destinationPath)) {
+			if (!Install(bundlePath, destinationPath)) {
 				NSLog(@"ERROR -- Could not copy myself to %@", destinationPath);
 				goto fail;
 			}
@@ -214,7 +217,9 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 		// NOTE: This final delete does not work if the source bundle is in a network mounted volume.
 		//       Calling rm or file manager's delete method doesn't work either. It's unlikely to happen
 		//       but it'd be great if someone could fix this.
-		if (!isNestedApplication && diskImageDevice == nil && !DeleteOrTrash(bundlePath)) {
+		// A path that is still translocated (its original could not be resolved) is left alone: Finder resolves it to
+		// the original location, which can be the destination we just installed to.
+		if (!isNestedApplication && diskImageDevice == nil && !IsTranslocatedPath(bundlePath) && !DeleteOrTrash(bundlePath)) {
 			NSLog(@"WARNING -- Could not delete application after moving it to Applications folder");
 		}
 
@@ -255,6 +260,43 @@ BOOL PFMoveIsInProgress(void) {
 
 #pragma mark -
 #pragma mark Helper Functions
+
+static NSString *OriginalBundlePath(void) {
+	NSURL *bundleURL = [[NSBundle mainBundle] bundleURL];
+
+	// App Translocation (macOS 10.12+) runs a quarantined app that Finder did not move from a randomized read-only
+	// mount. Every decision below must use the original location instead: whether the app is already in
+	// /Applications, whether it is on a disk image, what to copy and what to delete. The functions that map the mount
+	// back are not in the public SDK, so look them up at runtime (as in upstream's pull request #60) and fall back to
+	// the bundle path if they are gone.
+	Boolean (*mySecTranslocateIsTranslocatedURL)(CFURLRef path, bool *isTranslocated, CFErrorRef *error) =
+		(Boolean (*)(CFURLRef, bool *, CFErrorRef *)) dlsym(RTLD_DEFAULT, "SecTranslocateIsTranslocatedURL");
+	CFURLRef (*mySecTranslocateCreateOriginalPathForURL)(CFURLRef translocatedPath, CFErrorRef *error) =
+		(CFURLRef (*)(CFURLRef, CFErrorRef *)) dlsym(RTLD_DEFAULT, "SecTranslocateCreateOriginalPathForURL");
+	if (mySecTranslocateIsTranslocatedURL == NULL || mySecTranslocateCreateOriginalPathForURL == NULL) {
+		NSLog(@"WARNING -- Could not look up the App Translocation functions");
+		return [bundleURL path];
+	}
+
+	bool isTranslocated = false;
+	if (!mySecTranslocateIsTranslocatedURL((__bridge CFURLRef)bundleURL, &isTranslocated, NULL) || !isTranslocated) {
+		return [bundleURL path];
+	}
+
+	CFURLRef originalURL = mySecTranslocateCreateOriginalPathForURL((__bridge CFURLRef)bundleURL, NULL);
+	if (originalURL == NULL) {
+		NSLog(@"WARNING -- Could not resolve the original location of translocated '%@'", [bundleURL path]);
+		return [bundleURL path];
+	}
+
+	NSString *originalPath = [(NSURL *)CFBridgingRelease(originalURL) path];
+	NSLog(@"INFO -- Running translocated from '%@'", originalPath);
+	return originalPath;
+}
+
+static BOOL IsTranslocatedPath(NSString *path) {
+	return [path rangeOfString:@"/AppTranslocation/"].location != NSNotFound;
+}
 
 static NSString *PreferredInstallLocation(BOOL *isUserDirectory) {
 	// Return the preferred install location.
@@ -455,7 +497,7 @@ static BOOL DeleteOrTrash(NSString *path) {
 	}
 	else {
 		// Don't log warning if on Sierra and running inside App Translocation path
-		if ([path rangeOfString:@"/AppTranslocation/"].location == NSNotFound)
+		if (!IsTranslocatedPath(path))
 			NSLog(@"WARNING -- Could not delete '%@': %@", path, [error localizedDescription]);
 		
 		return Trash(path);
@@ -475,6 +517,7 @@ static BOOL AuthorizedInstall(NSString *srcPath, NSString *dstPath, BOOL *cancel
 
 	int pid, status;
 	AuthorizationRef myAuthorizationRef;
+	NSString *temporaryPath = TemporaryPathNextTo(dstPath);
 
 	// Get the authorization
 	OSStatus err = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &myAuthorizationRef);
@@ -506,21 +549,51 @@ static BOOL AuthorizedInstall(NSString *srcPath, NSString *dstPath, BOOL *cancel
 	}
 	if (!security_AuthorizationExecuteWithPrivileges) goto fail;
 
-	// Delete the destination
+	// Copy next to the destination and replace the destination only once the copy is verified, so that no failure
+	// leaves the Applications folder without the app.
 	{
-		char *args[] = {"-rf", (char *)[dstPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/rm", kAuthorizationFlagDefaults, args, NULL);
+		char *args[] = {"-pR", (char *)[srcPath fileSystemRepresentation], (char *)[temporaryPath fileSystemRepresentation], NULL};
+		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/cp", kAuthorizationFlagDefaults, args, NULL);
 		if (err != errAuthorizationSuccess) goto fail;
 
 		// Wait until it's done
 		pid = wait(&status);
-		if (pid == -1 || !WIFEXITED(status)) goto fail; // We don't care about exit status as the destination most likely does not exist
+		if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) goto failRemovingCopy;
 	}
 
-	// Copy
+	// The copy belongs to root, so the user's xattr in Relaunch() could not clear its quarantine, and it would run
+	// translocated again. xattr exits with 0 when no file has the attribute.
 	{
-		char *args[] = {"-pR", (char *)[srcPath fileSystemRepresentation], (char *)[dstPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/cp", kAuthorizationFlagDefaults, args, NULL);
+		char *args[] = {"-d", "-r", "com.apple.quarantine", (char *)[temporaryPath fileSystemRepresentation], NULL};
+		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/usr/bin/xattr", kAuthorizationFlagDefaults, args, NULL);
+		if (err != errAuthorizationSuccess) goto failRemovingCopy;
+
+		// Wait until it's done
+		pid = wait(&status);
+		if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) goto failRemovingCopy;
+	}
+
+	if (!IsCompleteCopy(srcPath, temporaryPath)) goto failRemovingCopy;
+
+	// Delete the destination
+	{
+		char *args[] = {"-rf", (char *)[dstPath fileSystemRepresentation], NULL};
+		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/rm", kAuthorizationFlagDefaults, args, NULL);
+		if (err != errAuthorizationSuccess) goto failRemovingCopy;
+
+		// Wait until it's done
+		pid = wait(&status);
+		if (pid == -1 || !WIFEXITED(status)) goto failRemovingCopy; // We don't care about exit status as the destination most likely does not exist
+	}
+
+	// mv would move the copy into a destination that survived rm, so make sure it is gone. From here on, the copy may be
+	// the only one left, so a failure keeps it.
+	if ([[NSFileManager defaultManager] fileExistsAtPath:dstPath]) goto fail;
+
+	// Move the copy into place
+	{
+		char *args[] = {(char *)[temporaryPath fileSystemRepresentation], (char *)[dstPath fileSystemRepresentation], NULL};
+		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/mv", kAuthorizationFlagDefaults, args, NULL);
 		if (err != errAuthorizationSuccess) goto fail;
 
 		// Wait until it's done
@@ -531,9 +604,47 @@ static BOOL AuthorizedInstall(NSString *srcPath, NSString *dstPath, BOOL *cancel
 	AuthorizationFree(myAuthorizationRef, kAuthorizationFlagDefaults);
 	return YES;
 
+failRemovingCopy:
+	{
+		char *args[] = {"-rf", (char *)[temporaryPath fileSystemRepresentation], NULL};
+		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/rm", kAuthorizationFlagDefaults, args, NULL);
+		if (err == errAuthorizationSuccess) wait(&status);
+	}
+
 fail:
 	AuthorizationFree(myAuthorizationRef, kAuthorizationFlagDefaults);
 	return NO;
+}
+
+static BOOL Install(NSString *srcPath, NSString *dstPath) {
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSError *error = nil;
+
+	// Copy next to the destination and replace an existing copy only once the new one is verified, so that no failure
+	// leaves the Applications folder without the app.
+	NSString *temporaryPath = TemporaryPathNextTo(dstPath);
+	if (!CopyBundle(srcPath, temporaryPath)) return NO;
+
+	StripQuarantine(temporaryPath);
+
+	if (!IsCompleteCopy(srcPath, temporaryPath)) {
+		[fm removeItemAtPath:temporaryPath error:NULL];
+		return NO;
+	}
+
+	// If a copy already exists in the Applications folder, put it in the Trash
+	if ([fm fileExistsAtPath:dstPath] && !Trash(dstPath)) {
+		[fm removeItemAtPath:temporaryPath error:NULL];
+		return NO;
+	}
+
+	// The old copy is in the Trash now, so a failure keeps the new one where it is.
+	if (![fm moveItemAtPath:temporaryPath toPath:dstPath error:&error]) {
+		NSLog(@"ERROR -- Could not move '%@' to '%@' (%@)", temporaryPath, dstPath, error);
+		return NO;
+	}
+
+	return YES;
 }
 
 static BOOL CopyBundle(NSString *srcPath, NSString *dstPath) {
@@ -546,6 +657,41 @@ static BOOL CopyBundle(NSString *srcPath, NSString *dstPath) {
 	else {
 		NSLog(@"ERROR -- Could not copy '%@' to '%@' (%@)", srcPath, dstPath, error);
 		return NO;
+	}
+}
+
+static NSString *TemporaryPathNextTo(NSString *dstPath) {
+	// Same folder, so the final move is a rename on one volume. The ".app" extension keeps the checks for "rm -rf" in
+	// AuthorizedInstall() meaningful for this path too.
+	NSString *name = [NSString stringWithFormat:@".%@.%@.app", [[dstPath lastPathComponent] stringByDeletingPathExtension], [[NSUUID UUID] UUIDString]];
+	return [[dstPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
+}
+
+static BOOL IsCompleteCopy(NSString *srcPath, NSString *copyPath) {
+	NSBundle *source = [NSBundle bundleWithPath:srcPath];
+	NSBundle *copy = [NSBundle bundleWithPath:copyPath];
+	NSString *executablePath = [copy executablePath];
+
+	BOOL isComplete = (copy != nil
+		&& [[copy bundleIdentifier] isEqualToString:[source bundleIdentifier]]
+		&& [[[copy infoDictionary] objectForKey:@"CFBundleVersion"] isEqual:[[source infoDictionary] objectForKey:@"CFBundleVersion"]]
+		&& executablePath != nil
+		&& [[NSFileManager defaultManager] isExecutableFileAtPath:executablePath]);
+	if (!isComplete) {
+		NSLog(@"ERROR -- The copy at '%@' is incomplete", copyPath);
+	}
+	return isComplete;
+}
+
+static void StripQuarantine(NSString *path) {
+	// A copy that keeps the quarantine attribute runs translocated again. Relaunch() clears it too, but only after
+	// this process has exited.
+	// No /usr/bin/xattr task here: -[NSTask waitUntilExit] runs the run loop, and the timers that come due while the
+	// alert was up fire then. One of them is AppKit's check that quits an app whose last window closed (2026.6 build
+	// 593 quit halfway through the move that way).
+	removexattr([path fileSystemRepresentation], "com.apple.quarantine", XATTR_NOFOLLOW);
+	for (NSString *relativePath in [[NSFileManager defaultManager] enumeratorAtPath:path]) {
+		removexattr([[path stringByAppendingPathComponent:relativePath] fileSystemRepresentation], "com.apple.quarantine", XATTR_NOFOLLOW);
 	}
 }
 
