@@ -35,7 +35,7 @@
 #define kStrMoveApplicationQuestionInfoWillRequirePasswd _I10NS(@"Note that this will require an administrator password.")
 #define kStrMoveApplicationQuestionInfoInDownloadsFolder _I10NS(@"This will keep your Downloads folder uncluttered.")
 #define kStrMoveApplicationQuestionInfoDoesNotSupportDMGTiming _I10NS(@"Timing may not function properly when run from a disk image.\nIn particular, tracking cannot resume automatically after you reboot.")
-#define kStrMoveApplicationQuestionInfoDoesNotSupportDMGNotTiming _I10NS(@"This app may not function properly when run from a disk image.\nIn particular, it cannot lauch automatically after you reboot.")
+#define kStrMoveApplicationQuestionInfoDoesNotSupportDMGNotTiming _I10NS(@"This app may not function properly when run from a disk image.\nIn particular, it cannot launch automatically after you reboot.")
 
 // Needs to be defined for compiling under 10.5 SDK
 #ifndef NSAppKitVersionNumber10_5
