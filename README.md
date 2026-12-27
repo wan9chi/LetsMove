@@ -3,6 +3,8 @@ LetsMove
 
 A sample project that demonstrates how to move a running Mac OS X application to the Applications folder.
 
+This is [Timing's fork](https://github.com/Timing-GmbH/LetsMove) as a Swift package, for [Buoy](https://github.com/wan9chi/buoy). See "Version History" for what else is different.
+
 ![Screenshot](http://i.imgur.com/euTRZiI.png)
 
 
@@ -16,14 +18,18 @@ Usage
 
 Option 1:
 
-Build then embed LetsMove.framework into your app.
+Add this repository as a Swift package. It needs macOS 12 or higher, and its alerts are only in English. In Objective-C, import it with `@import LetsMove;`.
 
 Option 2:
 
+Build then embed LetsMove.framework into your app.
+
+Option 3:
+
 Copy the following files into your project:
 
-- PFMoveApplication.h
-- PFMoveApplication.m
+- Sources/LetsMove/include/PFMoveApplication.h
+- Sources/LetsMove/PFMoveApplication.m
 
 If your project has ARC enabled, you'll want to disable ARC on the above files. You can do so by adding -fno-objc-arc compiler flag to your PFMoveApplication.m source file. See http://stackoverflow.com/questions/6646052/how-can-i-disable-arc-for-a-single-file-in-a-project/6658549#6658549
 
@@ -40,6 +46,12 @@ Public domain
 
 Version History
 ---------------
+
+* 2.0.0
+	- Can be used as a Swift package
+	- Doesn't ask for an administrator password anymore. Without permission to change the Applications folder, it says to use Finder instead
+	- The question takes the keyboard focus
+	- A copy that fails part way is removed
 
 * MrMage's changes (2026-10, ported from Timing 2026.6)
 	- App Translocation: decide from the original location (`SecTranslocateCreateOriginalPathForURL`, as in upstream's open pull request #60), and replace an existing copy only after the new one is copied next to it, stripped of quarantine and verified. Before, a quarantined copy in /Applications that ran translocated trashed itself and the fresh copy (upstream issue #86)
