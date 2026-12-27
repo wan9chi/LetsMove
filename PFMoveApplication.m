@@ -171,9 +171,12 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 	}
 
 	// Activate app -- work-around for focus issues related to "scary file from internet" OS dialog.
-	if (![NSApp isActive]) {
-		[NSApp activateIgnoringOtherApps:YES];
-	}
+	// Done from the alert's run loop, because macOS ignores it before that (seen on 27.3), and keys would go to another app.
+	[[NSRunLoop mainRunLoop] performInModes:@[NSModalPanelRunLoopMode] block:^{
+		if (![NSApp isActive]) {
+			[NSApp activateIgnoringOtherApps:YES];
+		}
+	}];
 
 	if ([alert runModal] == NSAlertFirstButtonReturn) {
 		NSLog(@"INFO -- Moving myself to the Applications folder");
