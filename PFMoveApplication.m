@@ -626,7 +626,10 @@ static BOOL Install(NSString *srcPath, NSString *dstPath) {
 	// Copy next to the destination and replace an existing copy only once the new one is verified, so that no failure
 	// leaves the Applications folder without the app.
 	NSString *temporaryPath = TemporaryPathNextTo(dstPath);
-	if (!CopyBundle(srcPath, temporaryPath)) return NO;
+	if (!CopyBundle(srcPath, temporaryPath)) {
+		[fm removeItemAtPath:temporaryPath error:NULL]; // It can be partly there
+		return NO;
+	}
 
 	StripQuarantine(temporaryPath);
 
