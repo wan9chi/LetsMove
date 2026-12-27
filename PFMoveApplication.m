@@ -9,7 +9,6 @@
 #import "PFMoveApplication.h"
 
 #import <AppKit/AppKit.h>
-#import <Security/Security.h>
 #import <dlfcn.h>
 #import <sys/mount.h>
 #import <sys/xattr.h>
@@ -32,7 +31,8 @@
 #define kStrMoveApplicationQuestionMessage _I10NS(@"I can move myself to the Applications folder if you'd like.")
 #define kStrMoveApplicationButtonMove _I10NS(@"Move to Applications Folder")
 #define kStrMoveApplicationButtonDoNotMove _I10NS(@"Do Not Move")
-#define kStrMoveApplicationQuestionInfoWillRequirePasswd _I10NS(@"Note that this will require an administrator password.")
+#define kStrMoveApplicationNoPermission _I10NS(@"I don't have permission to move myself there.")
+#define kStrMoveApplicationUseFinder _I10NS(@"You can quit me and drag me there in Finder instead.")
 #define kStrMoveApplicationQuestionInfoInDownloadsFolder _I10NS(@"This will keep your Downloads folder uncluttered.")
 #define kStrMoveApplicationQuestionInfoDoesNotSupportDMGTiming _I10NS(@"Timing may not function properly when run from a disk image.\nIn particular, tracking cannot resume automatically after you reboot.")
 #define kStrMoveApplicationQuestionInfoDoesNotSupportDMGNotTiming _I10NS(@"This app may not function properly when run from a disk image.\nIn particular, it cannot launch automatically after you reboot.")
@@ -62,7 +62,6 @@ static BOOL IsApplicationAtPathNested(NSString *path);
 static NSString *ContainingDiskImageDevice(NSString *path);
 static BOOL Trash(NSString *path);
 static BOOL DeleteOrTrash(NSString *path);
-static BOOL AuthorizedInstall(NSString *srcPath, NSString *dstPath, BOOL *canceled);
 static BOOL Install(NSString *srcPath, NSString *dstPath);
 static BOOL CopyBundle(NSString *srcPath, NSString *dstPath);
 static NSString *TemporaryPathNextTo(NSString *dstPath);
@@ -116,11 +115,11 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 	NSString *bundleName = [bundlePath lastPathComponent];
 	NSString *destinationPath = [applicationsDirectory stringByAppendingPathComponent:bundleName];
 
-	// Check if we need admin password to write to the Applications directory
-	BOOL needAuthorization = ([fm isWritableFileAtPath:applicationsDirectory] == NO);
+	// Check if we can write to the Applications directory
+	BOOL noPermission = ([fm isWritableFileAtPath:applicationsDirectory] == NO);
 
 	// Check if the destination bundle is already there but not writable
-	needAuthorization |= ([fm fileExistsAtPath:destinationPath] && ![fm isWritableFileAtPath:destinationPath]);
+	noPermission |= ([fm fileExistsAtPath:destinationPath] && ![fm isWritableFileAtPath:destinationPath]);
 
 	// Setup the alert
 	__autoreleasing NSAlert *alert = [[NSAlert alloc] init];
@@ -141,24 +140,25 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 
 		informativeText = kStrMoveApplicationQuestionMessage;
 
-		if (needAuthorization) {
-			informativeText = [informativeText stringByAppendingString:@" "];
-			informativeText = [informativeText stringByAppendingString:kStrMoveApplicationQuestionInfoWillRequirePasswd];
+		if (noPermission) {
+			informativeText = [@[kStrMoveApplicationNoPermission, kStrMoveApplicationUseFinder] componentsJoinedByString:@" "];
 		}
 		else if (IsInDownloadsFolder(bundlePath)) {
-			// Don't mention this stuff if we need authentication. The informative text is long enough as it is in that case.
 			informativeText = [informativeText stringByAppendingString:@" "];
 			informativeText = [informativeText stringByAppendingString:kStrMoveApplicationQuestionInfoInDownloadsFolder];
 		}
 
 		[alert setInformativeText:informativeText];
 
-		// Add accept button
-		[alert addButtonWithTitle:kStrMoveApplicationButtonMove];
+		// Without permission there is nothing to choose, so the alert only gets its default OK button
+		if (!noPermission) {
+			// Add accept button
+			[alert addButtonWithTitle:kStrMoveApplicationButtonMove];
 
-		// Add deny button
-		NSButton *cancelButton = [alert addButtonWithTitle:kStrMoveApplicationButtonDoNotMove];
-		[cancelButton setKeyEquivalent:[NSString stringWithFormat:@"%C", 0x1b]]; // Escape key
+			// Add deny button
+			NSButton *cancelButton = [alert addButtonWithTitle:kStrMoveApplicationButtonDoNotMove];
+			[cancelButton setKeyEquivalent:[NSString stringWithFormat:@"%C", 0x1b]]; // Escape key
+		}
 
 		// Setup suppression button
 		[alert setShowsSuppressionButton:YES];
@@ -178,42 +178,25 @@ void PFMoveToApplicationsFolderIfNecessary(void) {
 		}
 	}];
 
-	if ([alert runModal] == NSAlertFirstButtonReturn) {
+	if ([alert runModal] == NSAlertFirstButtonReturn && !noPermission) {
 		NSLog(@"INFO -- Moving myself to the Applications folder");
 
 		// Move
-		if (needAuthorization) {
-			BOOL authorizationCanceled;
-
-			if (!AuthorizedInstall(bundlePath, destinationPath, &authorizationCanceled)) {
-				if (authorizationCanceled) {
-					NSLog(@"INFO -- Not moving because user canceled authorization");
-					MoveInProgress = NO;
-					return;
-				}
-				else {
-					NSLog(@"ERROR -- Could not copy myself to /Applications with authorization");
-					goto fail;
-				}
+		// If a copy already exists in the Applications folder, Install() puts it in the Trash
+		if ([fm fileExistsAtPath:destinationPath]) {
+			// But first, make sure that it's not running
+			if (IsApplicationAtPathRunning(destinationPath)) {
+				// Give the running app focus and terminate myself
+				NSLog(@"INFO -- Switching to an already running version");
+				[[NSTask launchedTaskWithLaunchPath:@"/usr/bin/open" arguments:[NSArray arrayWithObject:destinationPath]] waitUntilExit];
+				MoveInProgress = NO;
+				exit(0);
 			}
 		}
-		else {
-			// If a copy already exists in the Applications folder, Install() puts it in the Trash
-			if ([fm fileExistsAtPath:destinationPath]) {
-				// But first, make sure that it's not running
-				if (IsApplicationAtPathRunning(destinationPath)) {
-					// Give the running app focus and terminate myself
-					NSLog(@"INFO -- Switching to an already running version");
-					[[NSTask launchedTaskWithLaunchPath:@"/usr/bin/open" arguments:[NSArray arrayWithObject:destinationPath]] waitUntilExit];
-					MoveInProgress = NO;
-					exit(0);
-				}
-			}
 
-			if (!Install(bundlePath, destinationPath)) {
-				NSLog(@"ERROR -- Could not copy myself to %@", destinationPath);
-				goto fail;
-			}
+		if (!Install(bundlePath, destinationPath)) {
+			NSLog(@"ERROR -- Could not copy myself to %@", destinationPath);
+			goto fail;
 		}
 
 		// Trash the original app. It's okay if this fails.
@@ -252,6 +235,7 @@ fail:
 		// Show failure message
 		alert = [[NSAlert alloc] init];
 		[alert setMessageText:kStrMoveApplicationCouldNotMove];
+		[alert setInformativeText:kStrMoveApplicationUseFinder];
 		[alert runModal];
 		MoveInProgress = NO;
 	}
@@ -507,118 +491,6 @@ static BOOL DeleteOrTrash(NSString *path) {
 	}
 }
 
-static BOOL AuthorizedInstall(NSString *srcPath, NSString *dstPath, BOOL *canceled) {
-	if (canceled) *canceled = NO;
-
-	// Make sure that the destination path is an app bundle. We're essentially running 'sudo rm -rf'
-	// so we really don't want to fuck this up.
-	if (![[dstPath pathExtension] isEqualToString:@"app"]) return NO;
-
-	// Do some more checks
-	if ([[dstPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] length] == 0) return NO;
-	if ([[srcPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] length] == 0) return NO;
-
-	int pid, status;
-	AuthorizationRef myAuthorizationRef;
-	NSString *temporaryPath = TemporaryPathNextTo(dstPath);
-
-	// Get the authorization
-	OSStatus err = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &myAuthorizationRef);
-	if (err != errAuthorizationSuccess) return NO;
-
-	AuthorizationItem myItems = {kAuthorizationRightExecute, 0, NULL, 0};
-	AuthorizationRights myRights = {1, &myItems};
-	AuthorizationFlags myFlags = (AuthorizationFlags)(kAuthorizationFlagInteractionAllowed | kAuthorizationFlagExtendRights | kAuthorizationFlagPreAuthorize);
-
-	err = AuthorizationCopyRights(myAuthorizationRef, &myRights, NULL, myFlags, NULL);
-	if (err != errAuthorizationSuccess) {
-		if (err == errAuthorizationCanceled && canceled)
-			*canceled = YES;
-		goto fail;
-	}
-
-	static OSStatus (*security_AuthorizationExecuteWithPrivileges)(AuthorizationRef authorization, const char *pathToTool,
-																   AuthorizationFlags options, char * const *arguments,
-																   FILE **communicationsPipe) = NULL;
-	if (!security_AuthorizationExecuteWithPrivileges) {
-		// On 10.7, AuthorizationExecuteWithPrivileges is deprecated. We want to still use it since there's no
-		// good alternative (without requiring code signing). We'll look up the function through dyld and fail
-		// if it is no longer accessible. If Apple removes the function entirely this will fail gracefully. If
-		// they keep the function and throw some sort of exception, this won't fail gracefully, but that's a
-		// risk we'll have to take for now.
-		security_AuthorizationExecuteWithPrivileges = (OSStatus (*)(AuthorizationRef, const char*,
-																   AuthorizationFlags, char* const*,
-																   FILE **)) dlsym(RTLD_DEFAULT, "AuthorizationExecuteWithPrivileges");
-	}
-	if (!security_AuthorizationExecuteWithPrivileges) goto fail;
-
-	// Copy next to the destination and replace the destination only once the copy is verified, so that no failure
-	// leaves the Applications folder without the app.
-	{
-		char *args[] = {"-pR", (char *)[srcPath fileSystemRepresentation], (char *)[temporaryPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/cp", kAuthorizationFlagDefaults, args, NULL);
-		if (err != errAuthorizationSuccess) goto fail;
-
-		// Wait until it's done
-		pid = wait(&status);
-		if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) goto failRemovingCopy;
-	}
-
-	// The copy belongs to root, so the user's xattr in Relaunch() could not clear its quarantine, and it would run
-	// translocated again. xattr exits with 0 when no file has the attribute.
-	{
-		char *args[] = {"-d", "-r", "com.apple.quarantine", (char *)[temporaryPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/usr/bin/xattr", kAuthorizationFlagDefaults, args, NULL);
-		if (err != errAuthorizationSuccess) goto failRemovingCopy;
-
-		// Wait until it's done
-		pid = wait(&status);
-		if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) goto failRemovingCopy;
-	}
-
-	if (!IsCompleteCopy(srcPath, temporaryPath)) goto failRemovingCopy;
-
-	// Delete the destination
-	{
-		char *args[] = {"-rf", (char *)[dstPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/rm", kAuthorizationFlagDefaults, args, NULL);
-		if (err != errAuthorizationSuccess) goto failRemovingCopy;
-
-		// Wait until it's done
-		pid = wait(&status);
-		if (pid == -1 || !WIFEXITED(status)) goto failRemovingCopy; // We don't care about exit status as the destination most likely does not exist
-	}
-
-	// mv would move the copy into a destination that survived rm, so make sure it is gone. From here on, the copy may be
-	// the only one left, so a failure keeps it.
-	if ([[NSFileManager defaultManager] fileExistsAtPath:dstPath]) goto fail;
-
-	// Move the copy into place
-	{
-		char *args[] = {(char *)[temporaryPath fileSystemRepresentation], (char *)[dstPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/mv", kAuthorizationFlagDefaults, args, NULL);
-		if (err != errAuthorizationSuccess) goto fail;
-
-		// Wait until it's done
-		pid = wait(&status);
-		if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) goto fail;
-	}
-
-	AuthorizationFree(myAuthorizationRef, kAuthorizationFlagDefaults);
-	return YES;
-
-failRemovingCopy:
-	{
-		char *args[] = {"-rf", (char *)[temporaryPath fileSystemRepresentation], NULL};
-		err = security_AuthorizationExecuteWithPrivileges(myAuthorizationRef, "/bin/rm", kAuthorizationFlagDefaults, args, NULL);
-		if (err == errAuthorizationSuccess) wait(&status);
-	}
-
-fail:
-	AuthorizationFree(myAuthorizationRef, kAuthorizationFlagDefaults);
-	return NO;
-}
-
 static BOOL Install(NSString *srcPath, NSString *dstPath) {
 	NSFileManager *fm = [NSFileManager defaultManager];
 	NSError *error = nil;
@@ -667,8 +539,7 @@ static BOOL CopyBundle(NSString *srcPath, NSString *dstPath) {
 }
 
 static NSString *TemporaryPathNextTo(NSString *dstPath) {
-	// Same folder, so the final move is a rename on one volume. The ".app" extension keeps the checks for "rm -rf" in
-	// AuthorizedInstall() meaningful for this path too.
+	// Same folder, so the final move is a rename on one volume.
 	NSString *name = [NSString stringWithFormat:@".%@.%@.app", [[dstPath lastPathComponent] stringByDeletingPathExtension], [[NSUUID UUID] UUIDString]];
 	return [[dstPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
 }
